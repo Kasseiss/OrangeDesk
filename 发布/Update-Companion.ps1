@@ -14,7 +14,15 @@ try {
     if($sourceHash -ne $expected){throw '新版程序完整性检查失败，更新已停止。'}
     Write-Host '正在正常关闭旧版伴航并保存程序备份。快橙本体和所选VPN节点保持原状态。'
     if(Test-Path -LiteralPath $target -PathType Leaf) {
-        $old=Start-Process -FilePath $target -ArgumentList @('shutdown','--close-ui') -WindowStyle Hidden -PassThru
+        # 安装版的界面不处理命令行。单文件更新后，目录内可能还留有旧版 orange.exe。
+        $shutdownExe=$target
+        $cli=Join-Path $install 'orange.exe'
+        if((Test-Path -LiteralPath $cli -PathType Leaf) -and
+           (Test-Path -LiteralPath (Join-Path $install '_internal') -PathType Container) -and
+           (Get-Item -LiteralPath $cli).VersionInfo.ProductVersion -eq (Get-Item -LiteralPath $target).VersionInfo.ProductVersion) {
+            $shutdownExe=$cli
+        }
+        $old=Start-Process -FilePath $shutdownExe -ArgumentList @('shutdown','--close-ui') -WindowStyle Hidden -PassThru
         if(-not $old.WaitForExit(60000)){throw '旧版仍在保存或恢复设置，请等待完成后重新运行更新器。'}
         if($old.ExitCode -ne 0){throw '旧版未确认正常退出，尚未替换程序。请在旧版中停止伴航后重试。'}
         $backup=Join-Path $install ('backups\'+(Get-Date -Format 'yyyyMMdd-HHmmss-fff'))

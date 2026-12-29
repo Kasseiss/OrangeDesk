@@ -51,4 +51,13 @@ class PathTests(unittest.TestCase):
         with self.assertRaises(RuntimeError): self.operation(registry,True)
         self.assertEqual(registry.values['Environment']['Path'],('C:\\Useful',1))
 
+class InstallerTests(unittest.TestCase):
+    def test_uninstall_uses_cli_for_cleanup(self):
+        script = Path(__file__).resolve().parents[1] / "packaging" / "OrangeDesk.iss"
+        uninstall = script.read_text(encoding="utf-8-sig").split("function InitializeUninstall()", 1)[1]
+        self.assertIn(r"FileExists(ExpandConstant('{app}\orange.exe'))", uninstall)
+        for command in ("wechat-direct", "claude-protection"):
+            self.assertIn(r"Exec(ExpandConstant('{app}\orange.exe'), '" + command +
+                          " disable --if-present'", uninstall)
+
 if __name__=='__main__': unittest.main()
