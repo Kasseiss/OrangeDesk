@@ -2,6 +2,8 @@ $ErrorActionPreference='Stop'
 $projectRoot=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 Set-Location -LiteralPath $projectRoot
 New-Item -ItemType Directory -Force -Path resources,licenses | Out-Null
+Copy-Item -LiteralPath '源码/RouteApi.cs' -Destination 'resources/RouteApi.cs'
+Copy-Item -LiteralPath '分流工具/china-ipv4.txt' -Destination 'resources/china-ipv4.txt'
 Copy-Item -LiteralPath '源码/CombinedRuntime.built.ps1' -Destination 'resources/runtime.ps1'
 Copy-Item -LiteralPath '快橙一键启动.cmd' -Destination 'resources/快橙一键启动.cmd'
 Copy-Item -LiteralPath 'tools/Start-ClaudeWithVpn.ps1' -Destination 'resources/Start-ClaudeWithVpn.ps1'

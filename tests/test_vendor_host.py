@@ -35,6 +35,10 @@ def native_stub(output: str) -> int:
     user.PostQuitMessage.argtypes = [ctypes.c_int]
 
     def procedure(hwnd, message, wparam, lparam):
+        if message == 0x8001:  # Pause only our own test process's message loop.
+            Path(output).with_suffix(".busy").touch()
+            time.sleep(1.5)
+            return 0
         if message == 0x10:  # Closing our QA stub only.
             user.DestroyWindow(hwnd)
             return 0
@@ -186,8 +190,14 @@ class VendorLifecycleTests(unittest.TestCase):
 
     def assert_restored(self):
         self.assertIsNone(self.stub.poll())
+        keys = ("parent", "style", "exstyle", "placement", "visible", "client_size")
+        # The GUI posts to the separate native window's input queue.
+        def restored():
+            actual = snapshot(self.target)
+            return all(actual[key] == self.original[key] for key in keys)
+        wait_for(restored, timeout=3)
         actual = snapshot(self.target)
-        for key in ("parent", "style", "exstyle", "placement", "visible", "client_size"):
+        for key in keys:
             self.assertEqual(actual[key], self.original[key], key)
 
     def test_resize_detach_restores_exact_original_and_keeps_native_window(self):
@@ -252,6 +262,7 @@ class VendorLifecycleTests(unittest.TestCase):
         self.assert_restored()
 
     def test_scroll_viewport_hides_until_original_window_fits(self):
+        from PySide6.QtCore import Qt
         from PySide6.QtWidgets import QScrollArea
         from app.vendor_host import VendorHost
         area = QScrollArea()
@@ -267,10 +278,44 @@ class VendorLifecycleTests(unittest.TestCase):
         host.changed.connect(lambda text, attached: messages.append((text, attached)))
         host.request_attach()
         self.assertTrue(wait_for(lambda: host.is_attached and host._record["state"] == "following"), messages)
+        self.assertEqual(host._record["anchor"], int(area.winId()))
+        self.assertFalse(host.testAttribute(Qt.WidgetAttribute.WA_NativeWindow))
+        self.assertFalse(area.viewport().testAttribute(Qt.WidgetAttribute.WA_NativeWindow))
         self.assertTrue(wait_for(lambda: not _api().IsWindowVisible(self.target.hwnd)))
         self.assertTrue(any(attached and "扩大" in message for message, attached in messages), messages)
         area.resize(460, 720)
         self.assertTrue(wait_for(lambda: bool(_api().IsWindowVisible(self.target.hwnd))))
+        self.assertTrue(host.detach())
+        self.assert_restored()
+
+    def test_switch_and_release_do_not_wait_for_a_busy_native_client(self):
+        host = self._host()
+        host.resize(460, 730)
+        self.assertTrue(wait_for(lambda: host._shown is True and _api().IsWindowVisible(self.target.hwnd)))
+        user = _api()
+        user.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        self.assertTrue(user.PostMessageW(self.target.hwnd, 0x8001, 0, 0))
+        self.assertTrue(wait_for(self.stub_path.with_suffix(".busy").exists))
+        started = time.monotonic()
+        host.hide()
+        host.show()
+        host.resize(440, 715)
+        host._check_guard()
+        self.assertTrue(host.detach())
+        self.assertLess(time.monotonic() - started, .9, "Qt waited on the client's 1.5s stall")
+        self.assertFalse(host._sync_timer.isActive())
+        self.assert_restored()
+
+    def test_resize_events_coalesce_into_one_pending_sync(self):
+        host = self._host()
+        host._sync_timer.stop()
+        with patch.object(host, "_sync_window", wraps=host._sync_window) as sync:
+            for width in range(430, 470):
+                host.resize(width, 726)
+            self.assertEqual(sync.call_count, 0)
+            self.assertTrue(host._sync_timer.isActive())
+            self.assertTrue(wait_for(lambda: sync.call_count > 0))
+            self.assertEqual(sync.call_count, 1)
         self.assertTrue(host.detach())
         self.assert_restored()
 

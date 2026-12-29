@@ -14,6 +14,7 @@ using System.Security.Authentication;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace FastOrangeCombined
 {
@@ -76,6 +77,15 @@ namespace FastOrangeCombined
                 if (rule == null || IPAddress.TryParse(rule, out address)) { UnsupportedRuleCount++; continue; }
                 if ((full ? exact : suffixes).Add(rule)) RuleCount++;
             }
+            // Keep Store metadata and Delivery Optimization on the same
+            // physical connection as the payload, without routing all Microsoft sites.
+            exact.Add("cn.bing.com");
+            exact.Add("storeedgefd.dsx.mp.microsoft.com");
+            exact.Add("licensing.mp.microsoft.com");
+            exact.Add("licensing.md.mp.microsoft.com");
+            suffixes.Add("do.dsp.mp.microsoft.com");
+            suffixes.Add("delivery.mp.microsoft.com");
+            suffixes.Add("download.windowsupdate.com");
             foreach (string input in (cnPrefixes ?? "").Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
             {
                 string prefix = input.Trim();
@@ -160,6 +170,8 @@ namespace FastOrangeCombined
 
         private bool IsAutomaticForcedVpn(string host)
         {
+            // Bing's international host must not be reclassified by its CDN address.
+            if (host == "bing.com" || host == "www.bing.com") return true;
             foreach (string suffix in vpnSuffixes)
                 if (host == suffix || host.EndsWith("." + suffix, StringComparison.OrdinalIgnoreCase)) return true;
             return false;
@@ -216,6 +228,14 @@ namespace FastOrangeCombined
             overrideMode = GetOverrideNormalized(host, snapshot);
             forcedVpn = overrideMode == "vpn" || (overrideMode.Length == 0 && IsAutomaticForcedVpn(host));
             return overrideMode.Length == 0 ? IsAutomaticDirect(host) : overrideMode == "direct";
+        }
+
+        // Only a CONNECT request on 443 qualifies. The ordinary route for these
+        // hosts remains forced VPN, including after an unsuccessful direct trial.
+        internal static bool TryDownloadDirect(string host, int port, bool tunnel, string overrideMode)
+        {
+            return tunnel && port == 443 && overrideMode == "" &&
+                (host == "cdn.openai.com" || Regex.IsMatch(host, @"\Asdmntpr[a-z0-9]+\.oaiusercontent\.com\z"));
         }
 
         internal static uint Number(IPAddress address)
@@ -326,6 +346,7 @@ namespace FastOrangeCombined
         private readonly Dictionary<int, Session> sessions = new Dictionary<int, Session>();
         private readonly Queue<string> events = new Queue<string>();
         private readonly DirectDns resolver = new DirectDns();
+        private readonly DownloadProbe downloads = new DownloadProbe();
         private TcpListener listener;
         private bool running;
         private int nextId, physicalIndex;
@@ -380,7 +401,7 @@ namespace FastOrangeCombined
             List<Session> close = new List<Session>();
             lock (gate)
             {
-                if (physicalIndex != physicalInterfaceIndex) resolver.ChangeInterface();
+                if (physicalIndex != physicalInterfaceIndex) { resolver.ChangeInterface(); downloads.Clear(); }
                 bool changed = valid ? vpnBinding == null || vpnBinding.Index != vpnInterfaceIndex ||
                     vpnBinding.Guid != guid || !vpnBinding.Address.Equals(address) : vpnBinding != null;
                 foreach (Session session in sessions.Values)
@@ -453,6 +474,7 @@ namespace FastOrangeCombined
             }
             foreach (Session session in close) session.Close();
             resolver.Clear();
+            downloads.Clear();
         }
 
         public void Dispose() { Stop(); }
@@ -603,6 +625,13 @@ namespace FastOrangeCombined
                 }
                 Direct = owner.policy.SelectRoute(host, out overrideMode, out forcedVpn);
                 lock (owner.gate) { interfaceIndex = owner.physicalIndex; binding = owner.vpnBinding; }
+                if (interfaceIndex > 0 && DomainPolicy.TryDownloadDirect(host, destinationPort, tunnel, overrideMode))
+                {
+                    Direct = true;
+                    timeoutSeconds = 10; Touch(); dnsStarted = Stopwatch.GetTimestamp();
+                    owner.resolver.Resolve(host, interfaceIndex, DownloadResolved);
+                    return;
+                }
                 if (!Direct && !owner.ValidateVpn(binding, null)) { Fail(503, "vpn-not-ready"); return; }
                 if (Direct && interfaceIndex <= 0 && (interfaceIndex < 0 || literal == null || !IPAddress.IsLoopback(literal)))
                 { Fail(503, "physical-interface-unavailable"); return; }
@@ -610,6 +639,38 @@ namespace FastOrangeCombined
                 if (literal != null) Resolved(new IPAddress[] { literal }, "literal");
                 else if (Direct) owner.resolver.Resolve(host, interfaceIndex, Resolved);
                 else ResolveSystem();
+            }
+
+            private async void DownloadResolved(IPAddress[] resolved, string source)
+            {
+                if (IsClosed || IsTerminating) return;
+                dnsMilliseconds = (Stopwatch.GetTimestamp() - dnsStarted) * 1000 / Stopwatch.Frequency;
+                dnsSource = source; tcpStarted = Stopwatch.GetTimestamp();
+                IPAddress address = resolved == null ? null : Array.Find(resolved, DownloadProbe.IsPublic);
+                Socket candidate = null;
+                try
+                {
+                    if (address != null &&
+                        await owner.downloads.Check(host, interfaceIndex, address).ConfigureAwait(false) &&
+                        !IsClosed && !IsTerminating)
+                        candidate = await DownloadProbe.Open(interfaceIndex, address).ConfigureAwait(false);
+                }
+                catch (Exception) { SafeClose(candidate); candidate = null; }
+                if (IsClosed || IsTerminating) { SafeClose(candidate); return; }
+                if (candidate != null)
+                {
+                    upstream = candidate;
+                    if (IsClosed || IsTerminating) { SafeClose(candidate); return; }
+                    try { Connected(address); } catch (Exception) { Close(); }
+                    return;
+                }
+                // No CONNECT success or user bytes have been sent. Start a fresh
+                // lookup and use the ordinary checked, bound VPN path exactly once.
+                Direct = false;
+                if (!owner.ValidateVpn(binding, null)) { Fail(503, "vpn-not-ready"); return; }
+                owner.Event("RETRY " + host + " mode=VPN reason=download-direct-unavailable");
+                Touch(); dnsStarted = Stopwatch.GetTimestamp();
+                ResolveSystem();
             }
 
             private void ResolveSystem()
@@ -872,6 +933,104 @@ namespace FastOrangeCombined
                     state = remaining == 0 ? 4 : 1;
                 }
                 return used;
+            }
+        }
+
+        // Probe a disposable TLS socket. The actual tunnel gets a fresh socket
+        // to the same IP. No HTTP request, cookies, URL or client data are sent.
+        internal sealed class DownloadProbe
+        {
+            private sealed class Entry
+            {
+                internal Task<bool> Result;
+                internal DateTime Started;
+            }
+            private readonly Dictionary<string, Entry> cache = new Dictionary<string, Entry>();
+            private readonly Func<string, int, IPAddress, Task<bool>> probe;
+            internal DownloadProbe() : this(CheckTls) { }
+            internal DownloadProbe(Func<string, int, IPAddress, Task<bool>> probe) { this.probe = probe; }
+            internal void Clear() { lock (cache) cache.Clear(); }
+
+            internal static bool IsPublic(IPAddress address)
+            {
+                if (address.AddressFamily != AddressFamily.InterNetwork) return false;
+                byte[] ip = address.GetAddressBytes();
+                return ip[0] > 0 && ip[0] < 224 && ip[0] != 10 && ip[0] != 127 &&
+                    !(ip[0] == 100 && ip[1] >= 64 && ip[1] <= 127) &&
+                    !(ip[0] == 169 && ip[1] == 254) &&
+                    !(ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31) &&
+                    !(ip[0] == 192 && ip[1] == 168) &&
+                    !(ip[0] == 198 && (ip[1] == 18 || ip[1] == 19));
+            }
+
+            internal Task<bool> Check(string host, int index, IPAddress address)
+            {
+                string key = index.ToString(CultureInfo.InvariantCulture) + "/" + host + "/" + address;
+                lock (cache)
+                {
+                    Entry item;
+                    if (cache.TryGetValue(key, out item))
+                    {
+                        if (!item.Result.IsCompleted) return item.Result;
+                        bool ok = item.Result.Status == TaskStatus.RanToCompletion && item.Result.Result;
+                        if (DateTime.UtcNow < item.Started.AddSeconds(ok ? 120 : 20)) return item.Result;
+                    }
+                    if (cache.Count >= 128) cache.Clear();
+                    item = new Entry { Started = DateTime.UtcNow, Result = probe(host, index, address) };
+                    cache[key] = item;
+                    return item.Result;
+                }
+            }
+
+            internal static async Task<Socket> Open(int index, IPAddress address)
+            {
+                Socket socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                try
+                {
+                    socket.NoDelay = true;
+                    socket.SetSocketOption(SocketOptionLevel.IP, (SocketOptionName)31, IPAddress.HostToNetworkOrder(index));
+                    Task<bool> connect = Connect(socket, address);
+                    if (await Task.WhenAny(connect, Task.Delay(1500)).ConfigureAwait(false) == connect &&
+                        await connect.ConfigureAwait(false)) return socket;
+                }
+                catch (Exception) { }
+                SafeClose(socket);
+                return null;
+            }
+
+            private static async Task<bool> Connect(Socket socket, IPAddress address)
+            {
+                try
+                {
+                    await Task.Factory.FromAsync(socket.BeginConnect, socket.EndConnect,
+                        (EndPoint)new IPEndPoint(address, 443), null).ConfigureAwait(false);
+                    return true;
+                }
+                catch (Exception) { return false; }
+            }
+
+            private static async Task<bool> CheckTls(string host, int index, IPAddress address)
+            {
+                using (Socket socket = await Open(index, address).ConfigureAwait(false))
+                {
+                    if (socket == null) return false;
+                    Task<bool> handshake = Handshake(socket, host);
+                    return await Task.WhenAny(handshake, Task.Delay(2200)).ConfigureAwait(false) == handshake &&
+                        await handshake.ConfigureAwait(false);
+                }
+            }
+
+            private static async Task<bool> Handshake(Socket socket, string host)
+            {
+                try
+                {
+                    using (SslStream tls = new SslStream(new NetworkStream(socket, false), false))
+                    {
+                        await tls.AuthenticateAsClientAsync(host, null, SslProtocols.Tls12, false).ConfigureAwait(false);
+                        return true;
+                    }
+                }
+                catch (Exception) { return false; }
             }
         }
 

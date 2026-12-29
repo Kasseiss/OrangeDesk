@@ -114,14 +114,14 @@ def _print_wechat_direct(value: dict, as_json: bool) -> None:
     state, enabled = value.get("state"), value.get("enabled")
     labels = {"pending": "等待授权及核验", "checking": "正在核验"}
     if state == "running" and enabled is True:
-        label = "已核验生效"
+        label = "仍在运行或设为自动启动"
     elif state == "disabled" and enabled is False:
         label = "已核验关闭"
     elif state in ("not-installed", "needs-setup") and enabled is False:
         label = "已核验未安装"
     else:
         label = labels.get(state, "状态未确认")
-    print("微信直连 · " + label)
+    print("旧版微信分流 · " + label)
     print(value.get("message", ""))
 
 
@@ -139,8 +139,6 @@ def _wechat_recovery(args) -> int:
             if args.wechat_action == "status":
                 _print_wechat_direct(value, as_json)
                 return 0 if confirmed else 1
-            # A successful synchronous query maps confirmed absence to
-            # needs-setup when the saved preference remains on.
             if value.get("state") in ("disabled", "not-installed", "needs-setup") and value.get("enabled") is False:
                 _print_wechat_direct(value, as_json)
                 return 0
@@ -149,15 +147,17 @@ def _wechat_recovery(args) -> int:
         while value.get("state") == "pending":
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                value = dict(value, state="error", message="十分钟内未确认微信直连已关闭，请保留安装并重试。")
+                value = dict(value, state="error", message="十分钟内未确认旧版微信分流已关闭，请稍后重试。")
                 break
             time.sleep(min(0.5, remaining))
             value = manager.status()
-        if value.get("state") == "disabled" and value.get("enabled") is False:
+        disabled_receipt = value.get("state") == "disabled" and value.get("enabled") is False
+        if disabled_receipt:
             manager._query()
             value = manager.status()
         _print_wechat_direct(value, as_json)
-        return 0 if value.get("state") == "disabled" and value.get("enabled") is False else 1
+        confirmed_off = value.get("state") in ("disabled", "not-installed") and value.get("enabled") is False
+        return 0 if disabled_receipt and confirmed_off else 1
     except (WeChatDirectError, ServiceError, OSError) as exc:
         value = {"state": "error", "enabled": None, "message": "未完成：" + str(exc), "error": str(exc)}
         if as_json:
@@ -200,10 +200,10 @@ def cli_main(argv: list[str] | None = None) -> int:
         action.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="输出 JSON")
         if name == "disable":
             action.add_argument("--if-present", action="store_true", help="已核验无规则时直接成功；其余情况申请管理员授权清理")
-    wechat = commands.add_parser("wechat-direct", help="直接核验或关闭微信应用分流，不启动后台或代理")
+    wechat = commands.add_parser("wechat-direct", help="检查或关闭旧版微信分流，不影响新版微信与 QQ 直连")
     wechat.add_argument("--json", action="store_true", help="输出 JSON")
     wechat_actions = wechat.add_subparsers(dest="wechat_action", required=True)
-    for name, help_text in (("status", "直接核验微信应用分流"), ("disable", "申请管理员授权关闭微信应用分流")):
+    for name, help_text in (("status", "检查旧版微信分流组件"), ("disable", "申请管理员授权关闭旧版微信分流组件")):
         action = wechat_actions.add_parser(name, help=help_text)
         action.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="输出 JSON")
         if name == "disable":

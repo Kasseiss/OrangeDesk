@@ -7,6 +7,8 @@ theme switches without rebuilding pixmaps. Nothing here animates while idle.
 from __future__ import annotations
 
 import math
+import sys
+from functools import lru_cache
 
 from PySide6.QtCore import QEasingCurve, QPointF, QRectF, QSize, Qt, QVariantAnimation
 from PySide6.QtGui import (
@@ -15,6 +17,17 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QCheckBox, QLabel, QSizePolicy, QWidget
 
 from .theme import FONT_FAMILIES, LATIN_FAMILIES, PALETTES, is_dark_theme, tokens
+
+
+@lru_cache(maxsize=1)
+def animations_enabled():
+    """Respect the Windows accessibility setting at application startup."""
+    if sys.platform == "win32":
+        import ctypes
+        active = ctypes.c_int(1)
+        if ctypes.windll.user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(active), 0):
+            return bool(active.value)
+    return True
 
 
 def color(key: str, alpha: int | None = None) -> QColor:
@@ -108,6 +121,9 @@ class ElidedLabel(QLabel):
 
     def setText(self, text):
         text = str(text)
+        if self.text() == text and (not self._hide_when_empty or
+                                    (self.parentWidget() is not None and bool(text) != self.isHidden())):
+            return
         super().setText(text)
         if self._auto_tooltip:
             self.setToolTip(text if text else "")
@@ -214,6 +230,8 @@ class StatusPill(QLabel):
 
     def setText(self, text):
         text = str(text)
+        if self.text() == text:
+            return
         super().setText(text)
         for needle, tone in self._rules:
             if needle in text:
@@ -305,6 +323,7 @@ class ToggleSwitch(QCheckBox):
     def __init__(self, text: str, bold: bool = True):
         super().__init__(text)
         self._bold = bold
+        self.trailing = False
         self._offset = 0.0
         self._hover = False
         self._keyboard_focus = False
@@ -323,7 +342,7 @@ class ToggleSwitch(QCheckBox):
     def _animate(self, checked):
         target = 1.0 if checked else 0.0
         self.motion.stop()
-        if not self.isVisible():
+        if not self.isVisible() or not animations_enabled():
             self._offset = target
             self.update()
             return
@@ -335,6 +354,11 @@ class ToggleSwitch(QCheckBox):
         self.motion.stop()
         self._offset = 1.0 if self.isChecked() else 0.0
         super().showEvent(event)
+
+    def hideEvent(self, event):
+        self.motion.stop()
+        self._hover = False
+        super().hideEvent(event)
 
     def _font(self) -> QFont:
         return ui_font(13, QFont.Weight.DemiBold if self._bold else QFont.Weight.Normal)
@@ -373,7 +397,7 @@ class ToggleSwitch(QCheckBox):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         dark = is_dark_theme()
         enabled = self.isEnabled()
-        track = QRectF(1.5, (self.height() - self.TRACK_H) / 2, self.TRACK_W, self.TRACK_H)
+        track = QRectF(self.width()-self.TRACK_W-3 if self.trailing else 1.5, (self.height() - self.TRACK_H) / 2, self.TRACK_W, self.TRACK_H)
         radius = self.TRACK_H / 2
         if not enabled:
             p.setOpacity(.5)
@@ -402,4 +426,6 @@ class ToggleSwitch(QCheckBox):
         p.setFont(self._font())
         p.setPen(color("ink"))
         text_rect = QRectF(track.right() + 11, 0, self.width() - track.right() - 11, self.height())
+        if self.trailing:
+            text_rect = QRectF(2, 0, track.left()-8, self.height())
         p.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self.text())

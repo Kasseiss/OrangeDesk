@@ -20,12 +20,12 @@ class WechatCoordinatorTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.resources = self.root / "resources"
         self.manager = Mock()
-        self.initial = dict(desired_enabled=True, enabled=False, state="not-installed", message="needs setup")
+        self.initial = dict(desired_enabled=False, enabled=False, state="checking", message="legacy")
         self.manager.status.return_value = self.initial
         constructor = patch.object(engine, "WeChatDirect", return_value=self.manager)
         self.constructor = constructor.start()
         self.addCleanup(constructor.stop)
-        for name in ("ClaudeProtection", "NetworkDiagnostics"):
+        for name in ("ClaudeProtection", "NetworkDiagnostics", "SessionDirect"):
             patcher = patch.object(engine, name)
             result = patcher.start()
             result.return_value.status.return_value = dict(active=False, state="stopped", session_path="")
@@ -40,47 +40,47 @@ class WechatCoordinatorTests(unittest.TestCase):
         self.manager.change.assert_not_called()
         self.manager.refresh.assert_not_called()
 
-    def test_refresh_updates_actual_state_without_enabling_or_installing(self):
+    def test_refresh_does_not_launch_legacy_polling(self):
         actual = dict(desired_enabled=True, enabled=True, state="running", message="verified")
         self.manager.status.return_value = actual
         with patch.object(engine, "vpn_running", return_value=False), patch.object(engine, "vendor_shortcut", return_value=None), patch.object(engine, "hidden_spawn") as spawn:
             self.coordinator.refresh()
-        self.manager.refresh.assert_called_once_with()
+        self.manager.refresh.assert_not_called()
+        self.manager._query.assert_not_called()
         self.manager.change.assert_not_called()
         self.assertEqual(self.coordinator.status()["wechat_direct"], actual)
         self.assertEqual(self.coordinator.status()["state"], "stopped")
         spawn.assert_not_called()
 
-    def test_rpc_enable_and_disable_work_while_companion_is_stopped(self):
-        for action, flag in (("wechat-direct-enable", True), ("wechat-direct-disable", False)):
-            with self.subTest(action=action):
-                self.manager.reset_mock()
-                value = dict(desired_enabled=True, enabled=False, state="pending", message="waiting for UAC")
-                self.manager.change.return_value = value
-                with patch.object(engine, "hidden_spawn") as spawn:
-                    result = self.coordinator.dispatch(action)
-                self.manager.change.assert_called_once_with(flag)
-                self.assertEqual(result, {"wechat_direct": value, "message": value["message"]})
-                self.assertEqual(self.coordinator.status()["wechat_direct"], value)
-                self.assertEqual(self.coordinator.status()["state"], "stopped")
-                spawn.assert_not_called()
+    def test_only_legacy_disable_is_allowed(self):
+        with self.assertRaises(engine.ServiceError):
+            self.coordinator.dispatch("wechat-direct-enable")
+        self.manager.change.assert_not_called()
+        value = dict(desired_enabled=False, enabled=False, state="pending", message="waiting for UAC")
+        self.manager.change.return_value = value
+        with patch.object(engine, "hidden_spawn") as spawn:
+            result = self.coordinator.dispatch("wechat-direct-disable")
+        self.manager.change.assert_called_once_with(False)
+        self.assertEqual(result, {"wechat_direct": value, "message": value["message"]})
+        self.assertEqual(self.coordinator.status()["wechat_direct"], value)
+        spawn.assert_not_called()
 
     def test_rpc_manager_failure_is_service_error_without_false_cached_success(self):
         self.manager.change.side_effect = WeChatDirectError("管理员授权取消")
         with self.assertRaisesRegex(engine.ServiceError, "管理员授权取消"):
-            self.coordinator.dispatch("wechat-direct-enable")
+            self.coordinator.dispatch("wechat-direct-disable")
         self.assertEqual(self.coordinator.status()["wechat_direct"], self.initial)
 
     def test_client_timeout_is_twenty_seconds_and_mutation_is_not_retried(self):
         endpoint = {"port": 1}
-        for action in ("wechat-direct-enable", "wechat-direct-disable"):
+        for action in ("wechat-direct-disable",):
             with self.subTest(action=action), patch.object(client, "ensure_service") as ensure, patch.object(client, "_endpoint", return_value=endpoint), patch.object(client, "_send", return_value={"state": "pending"}) as send:
                 client.request(action)
                 ensure.assert_called_once_with()
                 send.assert_called_once_with(endpoint, action, None, 20)
         with patch.object(client, "ensure_service") as ensure, patch.object(client, "_endpoint", return_value=endpoint), patch.object(client, "_send", side_effect=urllib.error.URLError("offline")) as send:
             with self.assertRaises(engine.ServiceError):
-                client.request("wechat-direct-enable")
+                client.request("wechat-direct-disable")
             self.assertEqual(send.call_count, 1)
             self.assertEqual(ensure.call_count, 1)
 
@@ -167,6 +167,14 @@ class WechatRecoveryCliTests(unittest.TestCase):
         self.manager.change.assert_called_once_with(False)
         self.manager._query.assert_called_once_with()
 
+    def test_missing_service_is_off_only_after_successful_disable_receipt(self):
+        self.manager.change.return_value = dict(state="disabled", enabled=False, desired_enabled=False)
+        self.manager.status.return_value = dict(state="not-installed", enabled=False, desired_enabled=False)
+        code, output, _ = self.run_cli("disable", "--json")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(output)["state"], "not-installed")
+        self.manager._query.assert_called_once_with()
+
     def test_ten_minute_timeout_never_reports_success(self):
         self.manager.change.return_value = dict(state="pending", enabled=True)
         with patch.object(cli.time, "monotonic", side_effect=[0, 601]):
@@ -181,6 +189,7 @@ class WechatRecoveryCliTests(unittest.TestCase):
         for receipt, actual in ((dict(state="error", enabled=False), None),
                                 (dict(state="disabled", enabled=True), None),
                                 (dict(state="not-installed", enabled=False), None),
+                                (dict(state="disabled", enabled=False), dict(state="not-installed", enabled=True)),
                                 (dict(state="disabled", enabled=False), dict(state="error", enabled=False))):
             with self.subTest(receipt=receipt, actual=actual):
                 self.manager.reset_mock()

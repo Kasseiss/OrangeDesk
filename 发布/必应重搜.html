@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>必应重搜 · 快橙伴航</title>
+<style>
+:root{color-scheme:light dark;--base:#f7f9fc;--ink:#162438;--hint:#4d617b;--blue:#195cab;--fill:#deebff;--rule:#d9e1eb}
+@media(prefers-color-scheme:dark){:root{--base:#171e29;--ink:#f1f6fc;--hint:#b4c4da;--blue:#9ccaff;--fill:#223958;--rule:#334458}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--base);color:var(--ink);font:16px/1.8 "Segoe UI","Microsoft YaHei UI",sans-serif}
+main{width:min(680px,90%);margin:9vh auto 6vh}
+header{display:flex;align-items:center;gap:12px;font-size:15px}
+h1{font-size:clamp(32px,5vw,48px);font-weight:500;line-height:1.4;margin:40px 0 8px;letter-spacing:-.5px}
+p,li{color:var(--hint);margin:.65em 0}strong{color:var(--ink);font-weight:600}
+ol{padding-left:1.3em;margin:22px 0}li{padding-left:.4em}li::marker{color:var(--blue)}
+a{color:var(--blue);text-underline-offset:4px}#retry{display:inline-flex;align-items:center;gap:9px;padding:10px 22px;color:var(--blue);background:var(--fill);font-weight:600;border-radius:11px;cursor:grab;text-decoration:none;white-space:nowrap}
+#retry:active{cursor:grabbing}a:focus-visible,summary:focus-visible,button:focus-visible{outline:3px solid var(--blue);outline-offset:3px}
+section{display:flex;align-items:center;gap:22px;flex-wrap:wrap;margin:32px 0 22px;padding:23px 0;border-block:1px solid var(--rule)}
+small,details{font-size:14px;color:var(--hint)}kbd,code{font:14px Consolas,monospace;color:var(--ink)}
+summary{cursor:pointer;color:var(--blue)}textarea{display:block;background:var(--base);color:var(--ink);width:100%;margin:12px 0;border:1px solid var(--rule);padding:12px;border-radius:8px}
+button{font:inherit;border:0;background:var(--fill);color:var(--blue);border-radius:8px;padding:6px 16px;cursor:pointer}footer{margin-top:32px}
+</style>
+<main>
+  <header><svg aria-hidden="true" width="32" height="32" viewBox="0 0 32 32" fill="none"><path d="M4 16C15 16 15 6 25 6" stroke="#f89b56" stroke-width="2.5"/><path d="M4 16C15 16 15 26 25 26" stroke="currentColor" stroke-width="2.5"/><circle cx="26" cy="6" r="3" fill="#f89b56"/><circle cx="26" cy="26" r="3" fill="currentColor"/><circle cx="5" cy="16" r="3" fill="currentColor"/></svg>快橙伴航</header>
+  <h1>必应搜不到时，原词再搜一次</h1>
+  <p>平时继续用国际版。遇到空结果或内容跑题，点一下收藏栏中的「必应重搜」，在当前标签页切到国内版。按 <kbd>Alt + ←</kbd> 就能返回。</p>
+  <section>
+    <a id="retry" draggable="true" title="拖到 Edge 收藏夹栏保存">必应重搜</a>
+    <small>把左边的蓝色按钮拖到 Edge 收藏夹栏</small>
+  </section>
+  <ol>
+    <li>如果看不到收藏夹栏，按 <kbd>Ctrl + Shift + B</kbd> 展开。</li>
+    <li>只需拖一次。回到原来搜「小红书」的必应网页，点收藏夹里的<strong>必应重搜</strong>。</li>
+    <li>在国内版点同一个收藏可以切回国际版。两条线路沿用伴航当前的设置。</li>
+  </ol>
+  <details>
+    <summary>拖不进去时，手动添加收藏</summary>
+    <p>在 Edge 收藏夹栏右键，选择「添加页面」或「添加收藏夹」。名称填「必应重搜」，网址填下面的整行代码并保存。它只在你点击收藏时运行。</p>
+    <textarea rows="5" aria-label="收藏网址" readonly spellcheck="false"></textarea>
+    <button type="button" id="select">选中代码</button> <span id="note" role="status"></span>
+  </details>
+  <footer>
+    <p><a href="https://cn.bing.com/search?q=%E5%B0%8F%E7%BA%A2%E4%B9%A6&amp;setlang=zh-hans" rel="noreferrer">先试一下国内版「小红书」的结果</a></p>
+    <small>不安装扩展，不更改默认搜索。收藏只在必应网页搜索结果页读取网址中的关键词，切换时只把原词发给另一版必应。不会复制账号信息或原网址的跟踪参数。使用国内版时，该次查询会通过直连发给国内版必应。</small>
+  </footer>
+</main>
+<script>
+function rerunBingSearch(){
+  const page = new URL(location.href);
+  if (!['https://www.bing.com','https://bing.com','https://cn.bing.com'].includes(page.origin) || !/^\/search\/?$/i.test(page.pathname)) {
+    alert('请在必应网页搜索结果页使用。');
+    return;
+  }
+  const phrase = page.searchParams.get('q');
+  if (!phrase || !phrase.trim()) {alert('当前网址里没有搜索词。');return;}
+  const cn = page.hostname !== 'cn.bing.com';
+  const dest = new URL(cn ? 'https://cn.bing.com/search' : 'https://www.bing.com/search');
+  dest.searchParams.set('q', phrase);
+  if (cn) dest.searchParams.set('setlang','zh-hans');
+  const link = document.createElement('a');
+  link.href = dest.href;
+  link.rel = 'noreferrer';
+  link.referrerPolicy = 'no-referrer';
+  link.click();
+}
+const favorite = document.getElementById('retry');
+const address = 'javascript:('+rerunBingSearch.toString().replace(/\n\s*/g,' ')+')()';
+favorite.href = address;
+favorite.addEventListener('click',event=>{
+  event.preventDefault();
+  document.querySelector('details').open=true;
+  document.getElementById('note').textContent='请拖到收藏夹栏，或用上面的方法手动添加。';
+});
+const source = document.querySelector('textarea');
+source.value = address;
+document.getElementById('select').onclick=()=>{
+  source.focus();source.select();
+  document.getElementById('note').textContent='按 Ctrl + C 复制';
+};
+</script>
+</html>

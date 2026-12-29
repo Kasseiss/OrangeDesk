@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 from dataclasses import asdict, dataclass
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -54,6 +55,7 @@ class PROCESSENTRY32(ctypes.Structure):
                 ("name", wintypes.WCHAR * 260)]
 
 
+@lru_cache(maxsize=1)
 def _api():
     if os.name != "nt":
         raise VendorError("原厂窗口联动目前仅支持 Windows。")
@@ -77,6 +79,7 @@ def _api():
         "SetWindowPos": ([wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
                           ctypes.c_int, ctypes.c_int, wintypes.UINT], wintypes.BOOL),
         "ShowWindow": ([wintypes.HWND, ctypes.c_int], wintypes.BOOL),
+        "ShowWindowAsync": ([wintypes.HWND, ctypes.c_int], wintypes.BOOL),
         "SetPropW": ([wintypes.HWND, wintypes.LPCWSTR, wintypes.HANDLE], wintypes.BOOL),
         "GetPropW": ([wintypes.HWND, wintypes.LPCWSTR], wintypes.HANDLE),
         "RemovePropW": ([wintypes.HWND, wintypes.LPCWSTR], wintypes.HANDLE),
@@ -251,8 +254,8 @@ def set_long(hwnd: int, index: int, value: int) -> None:
         _checked(False, "恢复原厂窗口样式")
 
 
-def restore(record: dict) -> bool:
-    """Restore only this top-level lease; never change a parent or DPI context."""
+def restore(record: dict, *, asynchronous: bool = False) -> bool:
+    """Restore only this top-level lease. The Qt thread posts placement changes."""
     if not lease_matches(record):
         return False
     target = WindowTarget(**record["target"])
@@ -265,15 +268,15 @@ def restore(record: dict) -> bool:
     parent = original["parent"]
     if parent and not user.IsWindow(parent):
         raise VendorError("原厂窗口原有父窗口已退出，无法按原状态释放。")
-    set_long(target.hwnd, -16, original["style"])
-    set_long(target.hwnd, -20, original["exstyle"])
-    _checked(user.SetWindowPos(target.hwnd, None, 0, 0, 0, 0, 0x0037), "恢复原厂窗口边框")
+    # Following a top-level window never modifies its frame, styles or owner.
+    # Rewriting styles would send synchronous messages to another process and
+    # could overwrite changes the client itself made while it was open.
     data = original["placement"]
     placement = WINDOWPLACEMENT()
     placement.length = ctypes.sizeof(placement)
     # WPF_SETMINPOSITION is needed for the saved minimized coordinates.
     # GetWindowPlacement still reports flags=0 after restoration.
-    placement.flags = data["flags"] | 1
+    placement.flags = data["flags"] | 1 | (0x0004 if asynchronous else 0)  # WPF_ASYNCWINDOWPLACEMENT
     # Normal/minimized restoration can preserve placement without taking
     # foreground focus from an unrelated application.
     placement.showCmd = 4 if data["showCmd"] == 1 else 7 if data["showCmd"] == 2 else data["showCmd"]
@@ -281,7 +284,10 @@ def restore(record: dict) -> bool:
     placement.ptMaxPosition = POINT(*data["maximum"])
     placement.rcNormalPosition = RECT(*data["normal"])
     _checked(user.SetWindowPlacement(target.hwnd, ctypes.byref(placement)), "恢复原厂窗口位置")
-    user.ShowWindow(target.hwnd, 8 if original["visible"] else 0)
+    if asynchronous:
+        _checked(user.ShowWindowAsync(target.hwnd, 8 if original["visible"] else 0), "恢复原厂窗口可见性")
+    else:
+        user.ShowWindow(target.hwnd, 8 if original["visible"] else 0)
     user.RemovePropW(target.hwnd, PROPERTY_NAME)
     return True
 

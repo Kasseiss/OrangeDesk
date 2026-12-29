@@ -8,7 +8,7 @@ try {
     $target=Join-Path $install 'OrangeDesk.exe'
     if(-not (Test-Path -LiteralPath $source -PathType Leaf)){throw '找不到随附的快橙伴航.exe。请保持更新器和新版程序在同一个文件夹。'}
     $version=(Get-Item -LiteralPath $source).VersionInfo.ProductVersion
-    if($version -ne '1.3.3'){throw '新版程序的版本不正确，更新已停止。'}
+    if($version -ne '1.4.1'){throw '新版程序的版本不正确，更新已停止。'}
     $sourceHash=(Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
     $expected=(Get-Content -LiteralPath (Join-Path $PSScriptRoot '程序SHA256.txt') -Raw).Trim()
     if($sourceHash -ne $expected){throw '新版程序完整性检查失败，更新已停止。'}
@@ -28,6 +28,10 @@ try {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '网络监测使用说明.txt') -Destination (Join-Path $install '网络监测使用说明.txt')
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Claude出口保护使用说明.txt') -Destination (Join-Path $install 'Claude出口保护使用说明.txt')
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '微信直连使用说明.txt') -Destination (Join-Path $install '微信直连使用说明.txt')
+    foreach($file in @('安装与使用.txt','Bing.html','必应重搜.html')){
+        $doc=Join-Path $PSScriptRoot $file
+        if(Test-Path -LiteralPath $doc -PathType Leaf){ Copy-Item -LiteralPath $doc -Destination (Join-Path $install $file) }
+    }
     Start-Process -FilePath $target -WindowStyle Hidden | Out-Null
-    Write-Host '已更新为1.3.3新版界面。微信直连、Claude出口保护及网络监测的原有设置已保留。'
+    Write-Host '已更新至 1.4.1。使用底部导航切换页面，点击右下角“启动伴航”即可开始分流。'
 } catch {Write-Host ('更新未完成：'+$_.Exception.Message) -ForegroundColor Red;exit 1}

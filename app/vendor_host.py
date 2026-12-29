@@ -15,12 +15,12 @@ import threading
 import time
 import uuid
 
-from PySide6.QtCore import QThread, QTimer, Qt, Signal, QSize, QEvent
+from PySide6.QtCore import QThread, QTimer, Qt, Signal, Slot, QSize, QEvent
 from PySide6.QtWidgets import QWidget
 
 from .engine import atomic_json, gui_command, hidden_spawn, process_identity, process_parent_id, secure_directory
 from .vendor_guard import record_root
-from .vendor_windows import (VendorError, WindowTarget, POINT, RECT, _api, _checked, discover_target,
+from .vendor_windows import (VendorError, WindowTarget, POINT, _api, _checked, discover_target,
                              lease_matches, mark_lease, new_token,
                              require_target, restore, snapshot, window_pid)
 
@@ -114,19 +114,20 @@ def _prepare_lease(parent_hwnd: int, qa_target: WindowTarget | None = None) -> t
 
 
 class _DiscoverThread(QThread):
-    prepared = Signal(object)
-    failed = Signal(str)
+    prepared = Signal(int, object)
+    failed = Signal(int, str)
 
-    def __init__(self, parent_hwnd: int, qa_target: WindowTarget | None):
+    def __init__(self, parent_hwnd: int, qa_target: WindowTarget | None, generation: int):
         super().__init__()
         self.parent_hwnd = parent_hwnd
         self.qa_target = qa_target
+        self.generation = generation
 
     def run(self):
         try:
-            self.prepared.emit(_prepare_lease(self.parent_hwnd, self.qa_target))
+            self.prepared.emit(self.generation, _prepare_lease(self.parent_hwnd, self.qa_target))
         except Exception as exc:
-            self.failed.emit(str(exc) if isinstance(exc, VendorError) else "原厂窗口准备失败；快橙仍可独立使用。")
+            self.failed.emit(self.generation, str(exc) if isinstance(exc, VendorError) else "原厂窗口准备失败；快橙仍可独立使用。")
 
 
 # Discovery threads outlive a disappearing page safely; no QThread is destroyed
@@ -164,11 +165,16 @@ class VendorHost(QWidget):
         self._last_foreground = None
         self._size_warning = False
         self._preferred = QSize(360, 600)
-        self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
+        # Keep all stacked pages on the same Qt backing store. Only the main
+        # window needs a native handle for the guard and coordinate mapping.
         self.setMinimumSize(300, 500)
         self._watch = QTimer(self)
-        self._watch.setInterval(100)
+        self._watch.setInterval(200)
         self._watch.timeout.connect(self._check_guard)
+        self._sync_timer = QTimer(self)
+        self._sync_timer.setSingleShot(True)
+        self._sync_timer.setInterval(16)
+        self._sync_timer.timeout.connect(self._check_guard)
 
     @property
     def is_attached(self) -> bool:
@@ -184,23 +190,24 @@ class VendorHost(QWidget):
         if self._worker is not None:
             return
         self._generation += 1
-        generation = self._generation
-        parent_hwnd = int(self.winId())
-        worker = _DiscoverThread(parent_hwnd, self._qa_target)
+        parent_hwnd = int(self.window().winId())
+        worker = _DiscoverThread(parent_hwnd, self._qa_target, self._generation)
         self._worker = worker
         _DISCOVERY_THREADS.add(worker)
         worker.finished.connect(lambda: _DISCOVERY_THREADS.discard(worker))
         worker.finished.connect(worker.deleteLater)
-        worker.prepared.connect(lambda result: self._prepared(generation, result))
-        worker.failed.connect(lambda message: self._failed(generation, message))
+        worker.prepared.connect(self._prepared, Qt.ConnectionType.QueuedConnection)
+        worker.failed.connect(self._failed, Qt.ConnectionType.QueuedConnection)
         self.changed.emit("正在准备原厂窗口…", False)
         worker.start()
 
+    @Slot(int, str)
     def _failed(self, generation: int, message: str) -> None:
         if generation == self._generation:
             self._worker = None
             self.changed.emit(message, False)
 
+    @Slot(int, object)
     def _prepared(self, generation: int, result: tuple) -> None:
         target, record, path, guard = result
         if generation != self._generation:
@@ -226,7 +233,7 @@ class VendorHost(QWidget):
             self.window().installEventFilter(self)
             self._watch.start()
             self.changed.emit("原厂窗口已与伴航页面联动，可直接使用快橙原有功能。", True)
-            self._sync_window()
+            self._check_guard()
         except Exception as exc:
             message = str(exc) if isinstance(exc, VendorError) else "原厂窗口联动失败；快橙仍可独立使用。"
             try:
@@ -236,68 +243,76 @@ class VendorHost(QWidget):
             self.changed.emit(message, False)
 
     def _sync_window(self):
-        if not self.is_attached or not lease_matches(self._record):
-            return
+        """Called only after _check_guard validates the live window lease."""
         user = _api()
+        if not self.isVisible() or self.window().isMinimized():
+            if self._shown is not False:
+                _checked(user.ShowWindowAsync(self._target.hwnd, 0), "隐藏原厂窗口")
+            self._shown = False
+            self._size_warning = False
+            return
         foreground = int(user.GetForegroundWindow() or 0)
         foreground_pid = window_pid(foreground)
         active = foreground_pid in (os.getpid(), self._target.pid)
-        rectangle = RECT()
-        _checked(user.GetClientRect(int(self.winId()), ctypes.byref(rectangle)), "读取原厂页面区域")
         logical_visible = self.visibleRegion().boundingRect()
-        dpi = max(1, self.devicePixelRatioF())
-        left = max(0, round(logical_visible.left() * dpi))
-        top = max(0, round(logical_visible.top() * dpi))
-        viewport_width = max(0, min(rectangle.right - left, round(logical_visible.width() * dpi)))
-        viewport_height = max(0, min(rectangle.bottom - top, round(logical_visible.height() * dpi)))
+        dpi = self.devicePixelRatioF()
+        top_left = self.mapTo(self.window(), logical_visible.topLeft())
+        left, top = round(top_left.x() * dpi), round(top_left.y() * dpi)
+        viewport_width = round((top_left.x() + logical_visible.width()) * dpi) - left
+        viewport_height = round((top_left.y() + logical_visible.height()) * dpi) - top
         native_width, native_height = self._native_size
         fits = viewport_width >= native_width and viewport_height >= native_height
-        visible = self.isVisible() and not self.window().isMinimized() and active and fits
-        if visible:
+        if active and fits:
             scale = min(viewport_width / native_width, viewport_height / native_height, 1.15)
             width, height = round(native_width * scale), round(native_height * scale)
             origin = POINT(left + (viewport_width - width) // 2, top + (viewport_height - height) // 2)
-            _checked(user.ClientToScreen(int(self.winId()), ctypes.byref(origin)), "定位原厂页面区域")
+            _checked(user.ClientToScreen(self._record["anchor"], ctypes.byref(origin)), "定位原厂页面区域")
             geometry = (origin.x, origin.y, width, height)
             if self._shown is not True:
                 # Restore a minimized client before positioning it; doing this
                 # afterwards would move it back to its old normal placement.
-                user.ShowWindow(self._target.hwnd, 4)  # SW_SHOWNOACTIVATE
+                _checked(user.ShowWindowAsync(self._target.hwnd, 4), "显示原厂窗口")  # SW_SHOWNOACTIVATE
             if geometry != self._last_geometry or self._shown is not True or foreground != self._last_foreground:
                 # HWND_TOP affects only ordinary z-order. SWP_NOACTIVATE keeps
                 # the user's focus; this window never becomes globally topmost.
-                _checked(user.SetWindowPos(self._target.hwnd, None, *geometry, 0x0010), "定位原厂窗口")
+                # SWP_ASYNCWINDOWPOS posts to the vendor's separate input queue.
+                _checked(user.SetWindowPos(self._target.hwnd, None, *geometry, 0x4010), "定位原厂窗口")
                 self._last_geometry = geometry
             self._shown = True
         else:
             if self._shown is not False:
-                user.ShowWindow(self._target.hwnd, 0)
+                _checked(user.ShowWindowAsync(self._target.hwnd, 0), "隐藏原厂窗口")
             self._shown = False
-        if not fits and self.isVisible() and not self._size_warning:
+        if not fits and not self._size_warning:
             self.changed.emit("请扩大伴航窗口，以完整显示快橙原厂页面。", True)
-        self._size_warning = not fits and self.isVisible()
+        self._size_warning = not fits
         self._last_foreground = foreground
+
+    def _schedule_sync(self):
+        if self.is_attached and self._watch.isActive() and not self._sync_timer.isActive():
+            self._sync_timer.start()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if self.is_attached:
-            self._sync_window()
+        self._schedule_sync()
 
     def hideEvent(self, event):
         super().hideEvent(event)
-        if self.is_attached:
-            self._sync_window()
+        if self.is_attached and self._watch.isActive():
+            # Do not leave the independent window covering the new page.
+            self._watch.setInterval(1000)
+            self._check_guard()
 
     def showEvent(self, event):
         super().showEvent(event)
-        if self.is_attached:
-            self._sync_window()
+        self._watch.setInterval(200)
+        self._schedule_sync()
 
     def eventFilter(self, watched, event):
-        if self.is_attached and event.type() in (QEvent.Type.Move, QEvent.Type.Resize,
+        if self.is_attached and self.isVisible() and event.type() in (QEvent.Type.Move, QEvent.Type.Resize,
                                                 QEvent.Type.WindowStateChange,
                                                 QEvent.Type.WindowActivate, QEvent.Type.WindowDeactivate):
-            QTimer.singleShot(0, self._sync_window)
+            self._schedule_sync()
         return super().eventFilter(watched, event)
 
     def detach(self) -> bool:
@@ -308,6 +323,7 @@ class VendorHost(QWidget):
         if not self.is_attached:
             return True
         self._watch.stop()
+        self._sync_timer.stop()
         target, record, path = self._target, self._record, self._record_path
         if not lease_matches(record):
             _finish_record(path, record)
@@ -319,7 +335,7 @@ class VendorHost(QWidget):
             raise VendorError("原厂窗口已被其他宿主重新占用，未改动该窗口。请释放该宿主后重试。")
         record["state"] = "releasing"
         atomic_json(path, record)
-        if not restore(record):
+        if not restore(record, asynchronous=True):
             raise VendorError("原厂窗口恢复校验失败，已保留守护记录。请保持伴航打开并重试。")
         _finish_record(path, record)
         self._clear_lease()
@@ -327,6 +343,7 @@ class VendorHost(QWidget):
         return True
 
     def _clear_lease(self):
+        self.window().removeEventFilter(self)
         _reap_guard(self._guard, self._record_path)
         self._target = self._record = self._record_path = self._guard = None
         self._shown = None
@@ -334,6 +351,7 @@ class VendorHost(QWidget):
         self._last_foreground = None
 
     def _check_guard(self):
+        self._sync_timer.stop()
         if self._guard is not None and self._guard.poll() is not None:
             try:
                 self.detach()

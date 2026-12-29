@@ -1,7 +1,7 @@
 ﻿#requires -Version 5.1
 [CmdletBinding()]
 param(
-    [ValidateSet('Control','Worker','Ui','Preview','Restore')][string]$Role = 'Control',
+    [ValidateSet('Control','Worker','Ui','Preview','Restore','HotspotIdentity')][string]$Role = 'Control',
     [string]$SessionPath,
     [int]$ControllerId = 0,
     [long]$ControllerTicks = 0,
@@ -28,7 +28,7 @@ $script:StopReason = ''
 $script:FatalRouteError = $false
 $script:Bridge = $null
 $script:ProxyLease = $null
-$script:Version = '2026.10.14.recovery'
+$script:Version = '1.4.1'
 $script:LastDnsWarning = -999.0
 $script:BridgePolicy = $null
 $script:WhitelistRevision = 0
@@ -266,11 +266,73 @@ function Find-RecoveryRecord([string]$SessionId,[string]$PacUrl) {
     }
     return $null
 }
+# Local opt-in only. Windows profile names can be reused, so this only guards
+# actions issued by the companion and is not a device identity or a firewall.
+$script:GuardFingerprint=''
+$script:GuardDeadline=0.0
+$script:GuardWarning='热点防护：未确认仅连接已登记的 Wi-Fi。伴航不会重连，请检查快橙自身的连接。'
+function Get-HotspotFingerprint {
+    $adapters=@(Get-NetAdapter -Physical -IncludeHidden -ErrorAction Stop | Where-Object Status -eq 'Up')
+    if ($adapters.Count -ne 1) { throw $script:GuardWarning }
+    $adapter=$adapters[0]
+    if ($adapter.InterfaceType -ne 71 -or $adapter.Virtual -or -not $adapter.HardwareInterface -or
+        [int]$adapter.ifIndex -le 0 -or [guid]$adapter.InterfaceGuid -eq [guid]::Empty) { throw $script:GuardWarning }
+    $routes=@(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -PolicyStore ActiveStore -ErrorAction Stop |
+        Where-Object { $_.NextHop -ne '0.0.0.0' })
+    if ($routes.Count -ne 1 -or $routes[0].InterfaceIndex -ne $adapter.ifIndex -or
+        [string]::IsNullOrWhiteSpace($routes[0].NextHop)) { throw $script:GuardWarning }
+    $profiles=@(Get-NetConnectionProfile -InterfaceIndex $adapter.ifIndex -ErrorAction Stop)
+    if ($profiles.Count -ne 1 -or $profiles[0].InterfaceIndex -ne $adapter.ifIndex -or
+        [string]::IsNullOrWhiteSpace($profiles[0].Name) -or $profiles[0].IPv4Connectivity -notin @('Internet','LocalNetwork','Subnet')) {
+        throw $script:GuardWarning
+    }
+    $identity=([guid]$adapter.InterfaceGuid).ToString('D')+'|'+[string]$profiles[0].Name
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($sha.ComputeHash($script:Utf8.GetBytes($identity))).Replace('-','').ToLowerInvariant() }
+    finally { $sha.Dispose() }
+}
+function Read-HotspotGuard {
+    $path=Join-Path $StateRoot 'hotspot-guard.json'
+    try { $file=Get-Item -LiteralPath $path -Force -ErrorAction Stop }
+    catch [Management.Automation.ItemNotFoundException] { return '' }
+    if ($file.PSIsContainer -or $file.Length -gt 4096 -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw $script:GuardWarning
+    }
+    $config=Read-Json $path
+    if ($config -isnot [pscustomobject] -or $config.enabled -isnot [bool]) { throw $script:GuardWarning }
+    if (-not $config.enabled) { return '' }
+    if ($config.fingerprint -isnot [string] -or $config.fingerprint -cnotmatch '\A[a-f0-9]{64}\z') { throw $script:GuardWarning }
+    return $config.fingerprint
+}
+function Assert-TrustedHotspot {
+    if ($Simulation) { return }
+    try {
+        $expected=Read-HotspotGuard
+        # Removing or changing a running session's trusted network cannot turn
+        # off its guard. A new session can use the new setting.
+        if ($script:GuardFingerprint -and $expected -cne $script:GuardFingerprint) { throw $script:GuardWarning }
+        if ($expected) {
+            $script:GuardFingerprint=$expected
+            if ((Get-HotspotFingerprint) -cne $expected) { throw $script:GuardWarning }
+        }
+        $script:GuardDeadline=$script:Stopwatch.Elapsed.TotalSeconds+2
+    } catch {
+        $script:StopReason=$script:GuardWarning
+        throw [OperationCanceledException]::new($script:StopReason)
+    }
+}
 function Get-BrowserTarget {
     $routes=@(Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore)
     $physical=@{}; foreach ($adapter in @(Get-NetAdapter -Physical | Where-Object Status -eq 'Up')) { $physical[[int]$adapter.ifIndex]=$adapter }
     $defaults=@($routes | Where-Object { $_.DestinationPrefix -eq '0.0.0.0/0' -and $_.NextHop -ne '0.0.0.0' -and $physical.ContainsKey([int]$_.InterfaceIndex) })
-    if ($defaults.Count -ne 1) { throw '没有找到唯一的 Wi-Fi／网线出口，等待网络恢复。' }
+    if ($defaults.Count -gt 1) {
+        $settings=Read-Json (Join-Path $StateRoot 'appearance.json')
+        $kind=switch ([string]$settings.direct_preference) { 'wifi' {71} 'ethernet' {6} default {0} }
+        if ($kind) {
+            $defaults=@($defaults | Where-Object { [int]$physical[[int]$_.InterfaceIndex].InterfaceType -eq $kind })
+        }
+    }
+    if ($defaults.Count -ne 1) { throw '未找到唯一的直连出口。多网卡时请在设置中选择 Wi-Fi 或有线网卡。' }
     $halves=@($routes | Where-Object DestinationPrefix -in '0.0.0.0/1','128.0.0.0/1')
     $tap=@(Get-NetAdapter -IncludeHidden | Where-Object { $_.Status -eq 'Up' -and $_.InterfaceDescription -like '*TAP-Windows*' })
     $vpnReady=$halves.Count -eq 2 -and $halves[0].InterfaceIndex -eq $halves[1].InterfaceIndex -and
@@ -296,6 +358,7 @@ function Start-BrowserSplit {
     $script:Bridge=[FastOrangeCombined.BridgeServer]::new($policy,$token)
     [void]$script:Bridge.Start()
     $target=Get-BrowserTarget
+    Assert-TrustedHotspot
     $script:BrowserTarget=$target
     $script:Bridge.Configure($target.Index,$target.VpnIndex,$target.VpnGuid,$target.VpnAddress)
     $before=[FastOrangeCombined.ProxySettings]::Read()
@@ -320,6 +383,7 @@ function Sync-BrowserSplit {
         throw [OperationCanceledException]::new($script:StopReason)
     }
     $target=Get-BrowserTarget
+    Assert-TrustedHotspot
     $script:BrowserTarget=$target
     $script:Bridge.Configure($target.Index,$target.VpnIndex,$target.VpnGuid,$target.VpnAddress)
     $key='{0}|{1}|{2}|{3}|{4}' -f $target.Index,$target.Gateway,$target.VpnIndex,$target.VpnGuid,$target.VpnAddress
@@ -360,6 +424,7 @@ function Test-Continue {
     if (-not (Test-ProcessIdentity $ControllerId $ControllerTicks)) { $script:StopReason='黑框已关闭'; return $false }
     if ([IO.File]::Exists((Join-Path $SessionPath 'stop'))) { $script:StopReason='用户停止'; return $false }
     if ($RunSeconds -gt 0 -and $script:Stopwatch.Elapsed.TotalSeconds -ge $RunSeconds) { $script:StopReason='观察时间结束'; return $false }
+    if ($script:Stopwatch.Elapsed.TotalSeconds -ge $script:GuardDeadline) { Assert-TrustedHotspot }
     if (Test-AppAlive) { $script:SeenApp=$true; return $true }
     if ($script:SeenApp) { $script:StopReason='快橙已退出'; return $false }
     if ($script:Stopwatch.Elapsed.TotalSeconds -gt 60) { $script:StopReason='60 秒内没有启动快橙'; return $false }
@@ -402,6 +467,10 @@ function Request-Ui([string]$Action,$Expected) {
         if ($script:UiProcess.HasExited) { throw '界面检查进程退出，稍后重试。' }
         $result = Read-Json (Join-Path $SessionPath 'ui-response.json')
         if ($null -ne $result -and $result.Sequence -eq $sequence) {
+            if ($result.Error -ceq $script:GuardWarning) {
+                $script:StopReason=$script:GuardWarning
+                throw [OperationCanceledException]::new($script:StopReason)
+            }
             if ($result.Error) { throw [string]$result.Error }
             return $result.Value
         }
@@ -521,6 +590,7 @@ function Get-ConnectionSnapshot {
     return $result
 }
 function Test-UiMayAct {
+    Assert-TrustedHotspot
     return (Test-ProcessIdentity $OwnerId $OwnerTicks) -and (Test-ProcessIdentity $ControllerId $ControllerTicks) -and
         -not [IO.File]::Exists((Join-Path $SessionPath 'stop')) -and -not [IO.File]::Exists((Join-Path $SessionPath 'pause')) -and
         (Test-AppAlive)
@@ -770,6 +840,7 @@ function Start-Worker {
             $base.Metric=10; $base.Immortal=1; $script:FakeRoutes[$base.Key]=$base
             $prefixes=@('1.0.1.0/24','1.0.2.0/23','10.0.0.0/8')
         } else {
+            Assert-TrustedHotspot
             $proxyOwner=Acquire-ProxyOwnerLock
             Start-BrowserSplit
         }
@@ -803,6 +874,7 @@ function Start-Worker {
                     }
                     $decision=Get-ReconnectDecision $memory $snapshot $script:Stopwatch.Elapsed.TotalSeconds
                     if ($decision.Action -eq 'Connect' -and -not [IO.File]::Exists((Join-Path $SessionPath 'pause'))) {
+                        Assert-TrustedHotspot
                         if (Request-Ui 'Connect' $snapshot) { Write-Status ('已请求连接；'+$decision.Delay+' 秒内不重复请求。') }
                         else { Write-Status '按钮状态变化，本次未点击。' }
                     }
@@ -878,6 +950,7 @@ function Open-FastOrange {
     }
     $shortcut=Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\FastOrange\FastOrange.appref-ms'
     if (-not [IO.File]::Exists($shortcut)) { throw '未找到已安装的快橙快捷方式，请先手动打开快橙，再运行本工具。' }
+    Assert-TrustedHotspot
     Start-Process -FilePath $shortcut
 }
 function Read-ControlKey {
@@ -891,6 +964,7 @@ function Start-Control {
     Write-Host 'P：暂停/恢复自动重连。快橙从托盘退出后，本窗口也会结束。'
     Write-Host '请保持快橙已登录。分流只在本窗口运行期间启用，无需管理员权限。'
     try {
+        Assert-TrustedHotspot
         Open-FastOrange
         $ticks=(Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks
         $worker=Start-HiddenRole 'Worker' @('-ControllerId',$PID,'-ControllerTicks',$ticks)
@@ -955,6 +1029,10 @@ function Restore-TemporarySplit {
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
+    if ($Role -eq 'HotspotIdentity') {
+        try { [Console]::Out.WriteLine((Get-HotspotFingerprint)); exit 0 }
+        catch { exit 3 }
+    }
     if (-not $SessionPath -and $Role -notin 'Preview','Restore') { throw '缺少会话目录，请从一键 CMD 启动。' }
     switch ($Role) {
         'Control' { exit (Start-Control) }

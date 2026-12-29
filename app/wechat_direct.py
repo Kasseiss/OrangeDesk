@@ -1,4 +1,4 @@
-"""Explicit WeChat direct-routing setup; importing or checking never elevates."""
+"""Read and retire the legacy WeChat service. No installation or startup path."""
 from __future__ import annotations
 
 import ctypes
@@ -39,7 +39,6 @@ def _write(path: Path, value: dict) -> None:
 
 class WeChatDirect:
     PENDING_SECONDS = 600
-    REFRESH_SECONDS = 15
 
     def __init__(self, root: Path, resources: Path, powershell: str, owner_sid,
                  run=None, elevate=None):
@@ -52,37 +51,33 @@ class WeChatDirect:
         self.elevate = elevate or self._elevate
         self._lock = threading.RLock()
         self._operation = threading.Lock()
-        self._query_active = False
-        self._last_query = float("-inf")
-        self._generation = 0
         self._pending = None
-        desired = True
-        try:
-            preference = _read(self.directory / "preferences.json")
-            if preference.get("owner_sid") == self._sid() and type(preference.get("desired_enabled")) is bool:
-                desired = preference["desired_enabled"]
-        except (OSError, ValueError, TypeError, WeChatDirectError):
-            pass
-        self._cache = dict(state="needs-setup" if desired else "checking", enabled=False,
-                           desired_enabled=desired, owner_sid="", request_id="",
-                           interface_name="", message="微信直连默认开启，尚需安装并核验应用分流组件。"
-                           if desired else "正在核验已保存的微信直连状态。")
-        try:
-            # Saved status is evidence that a query is needed, never live proof.
-            saved = _read(self.directory / "status.json")
-            if saved.get("owner_sid") == self._sid():
-                self._cache.update(state="checking", message="正在核验应用分流服务及本地监听。")
-        except (OSError, ValueError, TypeError, WeChatDirectError):
-            pass
+        self._cache = dict(state="checking", enabled=False, desired_enabled=False,
+                           owner_sid="", request_id="", interface_name="",
+                           message="旧版微信分流仅支持检查和关闭。")
+        # Never replay an old opt-in. Invalidate a pending launch marker so the
+        # previous helper's next Assert-Request cannot proceed with that request.
         try:
             request = _read(self.directory / "last-request.json")
-            if (request.get("state") == "pending" and self._valid_request(request)
-                    and 0 <= time.time() - request["started_at"] < self.PENDING_SECONDS):
-                self._pending = request
-                self._cache.update(state="pending", request_id=request["request_id"],
-                                   message="正在等待微信直连安装及管理员操作结果。")
-        except (OSError, ValueError, TypeError, WeChatDirectError):
+            if request.get("state") == "pending" and self._valid_request(request):
+                if request["desired_enabled"]:
+                    self._finish(request, "cancelled")
+                    self._cache.update(message="已取消待处理的旧版微信启用请求。")
+                elif 0 <= time.time() - request["started_at"] < self.PENDING_SECONDS:
+                    self._pending = request
+                    self._cache.update(state="pending", request_id=request["request_id"],
+                                       message="等待旧版微信分流关闭结果。")
+                else:
+                    self._finish(request, "expired")
+        except FileNotFoundError:
             pass
+        except (OSError, ValueError, TypeError, WeChatDirectError):
+            self._cache.update(state="error", message="无法核对旧版微信分流请求，请检查旧组件状态。")
+
+    def _finish(self, request: dict, state: str) -> None:
+        path = self.directory / "last-request.json"
+        if _read(path) == request:
+            _write(path, dict(request, state=state))
 
     def _sid(self) -> str:
         sid = self.owner_sid() if callable(self.owner_sid) else self.owner_sid
@@ -104,7 +99,7 @@ class WeChatDirect:
     @staticmethod
     def _elevate(command: list[str]) -> int:
         if os.name != "nt":
-            raise WeChatDirectError("微信应用分流需要 Windows。")
+            raise WeChatDirectError("关闭旧版微信分流需要 Windows。")
         shell = ctypes.WinDLL("shell32", use_last_error=True)
         shell.ShellExecuteW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p,
                                        ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_int]
@@ -112,64 +107,59 @@ class WeChatDirect:
         return int(shell.ShellExecuteW(None, "runas", command[0],
                                       subprocess.list2cmdline(command[1:]), None, 0) or 0)
 
-    def _script(self) -> Path:
-        try:
-            names = ("Set-WeChatDirect.ps1", "WeChatDirectRelay.cs")
-            contents = {name: (self.resources / name).read_bytes() for name in names}
-            if any(not data for data in contents.values()):
-                raise ValueError("empty helper")
-            digest = hashlib.sha256(b"".join(contents[name] for name in names)).hexdigest()
-            folder = self.directory / "helpers" / digest
-            folder.mkdir(parents=True, exist_ok=True)
-            for name, data in contents.items():
-                target = folder / name
-                if not target.is_file() or target.read_bytes() != data:
-                    temporary = folder / (name + "." + uuid.uuid4().hex + ".tmp")
-                    try:
-                        temporary.write_bytes(data)
-                        os.replace(temporary, target)
-                    finally:
-                        temporary.unlink(missing_ok=True)
-            return folder / names[0]
-        except (OSError, ValueError) as exc:
-            raise WeChatDirectError("微信直连组件缺失或无法保存，请修复伴航安装。") from exc
-
     def _command(self, action: str) -> list[str]:
+        if action not in {"Status", "Disable"}:
+            raise WeChatDirectError("旧版微信分流只允许检查或关闭。")
+        script = self.resources / "Set-WeChatDirect.ps1"
+        if not script.is_file():
+            raise WeChatDirectError("缺少旧版微信分流检查脚本。")
+        if action == "Disable":
+            # An elevated close may outlive the temporary directory of a one-file build.
+            data = script.read_bytes()
+            if not data:
+                raise WeChatDirectError("旧版微信分流关闭脚本为空。")
+            folder = self.directory / "helpers" / hashlib.sha256(data).hexdigest()
+            folder.mkdir(parents=True, exist_ok=True)
+            script = folder / script.name
+            if not script.is_file() or script.read_bytes() != data:
+                temporary = folder / (script.name + "." + uuid.uuid4().hex + ".tmp")
+                try:
+                    temporary.write_bytes(data)
+                    os.replace(temporary, script)
+                finally:
+                    temporary.unlink(missing_ok=True)
         return [self.powershell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-                "-File", str(self._script()), "-Action", action, "-StateDir", str(self.directory),
+                "-File", str(script), "-Action", action, "-StateDir", str(self.directory),
                 "-OwnerSid", self._sid()]
 
     def change(self, enabled: bool) -> dict:
-        if type(enabled) is not bool:
-            raise WeChatDirectError("微信直连开关值无效。")
+        if enabled is not False:
+            raise WeChatDirectError("旧版微信分流已停用，仅支持关闭。")
         if not self._operation.acquire(blocking=False):
-            raise WeChatDirectError("微信直连正在处理中，请等待本次操作完成。")
+            raise WeChatDirectError("旧版微信分流正在关闭，请等待操作完成。")
         try:
             self.status()
             with self._lock:
                 if self._pending:
-                    raise WeChatDirectError("请先完成或取消当前管理员操作，首次安装可能需要几分钟。")
-                command = self._command("Enable" if enabled else "Disable")
+                    raise WeChatDirectError("请先完成或取消当前管理员操作。")
+                command = self._command("Disable")
                 request_id = str(uuid.uuid4())
                 request = dict(state="pending", request_id=request_id, started_at=time.time(),
-                               owner_sid=self._sid(), desired_enabled=enabled)
+                               owner_sid=self._sid(), desired_enabled=False)
                 old = dict(self._cache)
-                # The elevated helper validates this ID before any mutation.
                 _write(self.directory / "last-request.json", request)
                 self._pending = request
-                self._generation += 1
                 self._cache.update(state="pending", request_id=request_id,
-                                   message="等待管理员授权及组件安装，首次安装可能需要几分钟。")
+                                   message="等待管理员授权关闭旧版微信分流。")
             try:
                 result = self.elevate(command + ["-RequestId", request_id])
                 if not isinstance(result, int) or result <= 32:
-                    raise WeChatDirectError("管理员授权已取消或未能启动，微信直连设置保持原状。")
+                    raise WeChatDirectError("管理员授权已取消或未能启动，未确认旧版组件已关闭。")
             except Exception:
                 with self._lock:
-                    _write(self.directory / "last-request.json", dict(request, state="cancelled"))
                     self._pending = None
-                    self._generation += 1
                     self._cache = old
+                    self._finish(request, "cancelled")
                 raise
             return self.status()
         finally:
@@ -187,7 +177,7 @@ class WeChatDirect:
         if ((state == "running" and not value["enabled"])
                 or (state not in {"running", "error"} and value["enabled"])):
             raise ValueError("inconsistent WeChat direct verification")
-        return dict(state="needs-setup" if state == "not-installed" and self._cache["desired_enabled"] else state,
+        return dict(state=state,
                     enabled=value["enabled"], owner_sid=value["owner_sid"],
                     interface_name=str(value.get("interface_name", ""))[:256],
                     message=str(value.get("message", ""))[:2000])
@@ -198,78 +188,50 @@ class WeChatDirect:
                 return dict(self._cache)
             request = self._pending
             try:
-                receipt = _read(self.directory / ("request-" + request["request_id"] + ".result.json"))
-                if receipt.get("request_id") != request["request_id"]:
-                    raise ValueError("mismatched request receipt")
-                if receipt.get("desired_enabled") is not request["desired_enabled"]:
-                    raise ValueError("receipt does not match requested preference")
-                actual = self._actual(receipt)
-                success = receipt["state"] == ("running" if request["desired_enabled"] else "disabled")
-                if not success:
-                    actual["state"] = "error"
-                    actual["message"] = actual["message"] or "微信直连操作未通过系统核验，原开关偏好已保留。"
+                receipt = self.directory / ("request-" + request["request_id"] + ".result.json")
+                if not receipt.exists():
+                    if time.time() - request["started_at"] < self.PENDING_SECONDS:
+                        return dict(self._cache)
+                    self._finish(request, "expired")
+                    self._cache.update(state="error", enabled=False, message="十分钟内未收到旧版微信分流关闭结果。")
                 else:
-                    _write(self.directory / "preferences.json", dict(owner_sid=self._sid(),
-                           desired_enabled=request["desired_enabled"]))
-                    actual["desired_enabled"] = request["desired_enabled"]
-                _write(self.directory / "last-request.json", dict(request, state="complete"))
-                self._cache.update(actual)
-                self._pending = None
-                self._generation += 1
-            except FileNotFoundError:
-                if time.time() - request["started_at"] >= self.PENDING_SECONDS:
-                    _write(self.directory / "last-request.json", dict(request, state="expired"))
-                    self._pending = None
-                    self._generation += 1
-                    self._cache.update(state="error", enabled=False,
-                                       message="十分钟内未收到安装核验结果，可重新操作；当前是否生效尚未确认。")
-                else:
-                    try:
-                        progress = _read(self.directory / "progress.json")
-                        if (progress.get("request_id") == request["request_id"]
-                                and progress.get("state") == "pending"):
-                            self._cache["message"] = str(progress.get("message", "正在安装微信直连组件。"))[:2000]
-                    except (OSError, ValueError, TypeError):
-                        pass
+                    value = _read(receipt)
+                    if value.get("request_id") != request["request_id"] or value.get("desired_enabled") is not False:
+                        raise ValueError("mismatched disable receipt")
+                    actual = self._actual(value)
+                    if actual["state"] == "disabled":
+                        _write(self.directory / "preferences.json", dict(owner_sid=self._sid(), desired_enabled=False))
+                    else:
+                        actual["state"] = "error"
+                        actual["message"] = actual["message"] or "未确认旧版微信分流已关闭。"
+                    self._finish(request, "complete")
+                    self._cache.update(actual)
             except (OSError, ValueError, TypeError, WeChatDirectError) as exc:
-                self._cache.update(state="error", enabled=False, message="无法核对微信直连结果：" + str(exc))
-                # A bad receipt must not permanently lock out a new request.
-                _write(self.directory / "last-request.json", dict(request, state="invalid"))
-                self._pending = None
-                self._generation += 1
+                self._cache.update(state="error", enabled=False, message="无法核对旧版微信分流关闭结果：" + str(exc))
+                try:
+                    self._finish(request, "invalid")
+                except (OSError, ValueError):
+                    pass
+            self._pending = None
             return dict(self._cache)
 
-    def refresh(self) -> None:
-        self.status()
+    def _query(self) -> None:
+        """Synchronous CLI-only check. The companion does not poll old components."""
         with self._lock:
-            if self._pending or self._query_active or time.monotonic() - self._last_query < self.REFRESH_SECONDS:
+            if self.status()["state"] == "pending":
                 return
-            self._query_active = True
-            self._last_query = time.monotonic()
-            generation = self._generation
-        threading.Thread(target=self._query, args=(generation,), name="OrangeDesk-WeChatDirect", daemon=True).start()
-
-    def _query(self, generation=None) -> None:
-        with self._lock:
-            if generation is None:
-                generation = self._generation
-        try:
-            result = self.run(self._command("Status"), capture_output=True, encoding="utf-8-sig",
-                              errors="replace", timeout=15,
-                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            if result.returncode:
-                raise ValueError("微信直连状态核验失败")
-            if len(result.stdout) > 65536:
-                raise ValueError("status output is too large")
-            value = json.loads(result.stdout)
-            with self._lock:
-                if self._pending is None and generation == self._generation:
-                    self._cache.update(self._actual(value))
-        except (OSError, ValueError, TypeError, subprocess.TimeoutExpired, WeChatDirectError):
-            with self._lock:
-                if self._pending is None and generation == self._generation:
-                    self._cache.update(state="error", enabled=False,
-                                       message="无法核验微信直连服务及本地监听，请勿据此认为已生效。")
-        finally:
-            with self._lock:
-                self._query_active = False
+            try:
+                result = self.run(self._command("Status"), capture_output=True, encoding="utf-8-sig",
+                                  errors="replace", timeout=15,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                if len(result.stdout) > 65536:
+                    raise ValueError("status output is too large")
+                value = json.loads(result.stdout)
+                actual = self._actual(value)
+                if result.returncode and (actual["state"] != "error" or actual["enabled"]):
+                    raise ValueError("旧版微信分流状态核验失败")
+                if actual["state"] == "error" and not actual["message"]:
+                    actual["message"] = str(value.get("error") or "旧版微信分流状态核验失败。")[:2000]
+                self._cache.update(actual)
+            except (OSError, ValueError, TypeError, subprocess.TimeoutExpired, WeChatDirectError):
+                self._cache.update(state="error", enabled=False, message="无法核验旧版微信分流组件的状态。")

@@ -127,12 +127,15 @@ class VendorUiTests(unittest.TestCase):
         self.assertEqual(self.window.pages.currentIndex(), 4)
         self.assertEqual(self.window.vendor_host.attach_calls, 0)
 
-    def test_vendor_entry_cancels_unfinished_page_snapshot(self):
+    def test_vendor_entry_cancels_unfinished_page_motion(self):
         self.window._navigate(1)
+        self.assertTrue(self.window.pages.move_in.state().value)
         self.window._navigate(4)
-        self.assertFalse(self.window.page_transition.isVisible())
         self.assertEqual(self.window.pages.currentIndex(), 4)
-        self.assertEqual(self.window.page_transition.motion.state().value, 0)
+        self.assertEqual(self.window.pages.move_in.state().value, 0)
+        self.assertTrue(self.window.pages.tint.isHidden())
+        self.assertTrue(self.window.pages.widget(1).isHidden())
+        self.assertTrue(self.window.pages.widget(4).isVisible())
 
     def test_attached_control_state_is_explicit(self):
         self.window._vendor_host_changed("已显示快橙", True)

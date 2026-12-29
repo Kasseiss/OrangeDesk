@@ -12,59 +12,61 @@ FONT_FAMILIES = ("Microsoft YaHei UI", "Segoe UI")
 LATIN_FAMILIES = ("Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI")
 MONO_FAMILIES = ("Cascadia Mono", "Consolas", "Microsoft YaHei UI")
 
-# Graphite / ink workspace with one controlled warm accent.
+# Neutral surfaces, softer secondary text and a single warm action colour.
 PALETTES = {
     "dark": {
-        "base": "#111214",
+        "base": "#19191b",
+        "direct_line": "#edb481", "vpn_line": "#bcbcc8", "dock": "#242426",
         "sidebar": "#0c0d0f",
-        "panel": "#17181b",
-        "panel_high": "#1c1d21",
-        "raised": "#232428",
-        "border": "#28292e",
-        "border_strong": "#36373d",
-        "hairline": "#202125",
-        "ink": "#f3eee7",
-        "ink_soft": "#cdc7be",
-        "muted": "#928c84",
-        "faint": "#5f5b56",
-        "accent": "#ff8a3d",
-        "accent_hi": "#ffa45f",
-        "accent_lo": "#ea6c25",
-        "accent_ink": "#1d1008",
-        "accent_text": "#ffb07a",
-        "success": "#7fd3a9",
+        "panel": "#222224",
+        "panel_high": "#2b2b2e",
+        "raised": "#303034",
+        "border": "#303033",
+        "border_strong": "#444449",
+        "hairline": "#2e2e32",
+        "ink": "#f7f7f8",
+        "ink_soft": "#e1e1e5",
+        "muted": "#ababb1",
+        "faint": "#919198",
+        "accent": "#ffaf72",
+        "accent_hi": "#ffc596",
+        "accent_lo": "#f99552",
+        "accent_ink": "#311806",
+        "accent_text": "#f7b783",
+        "success": "#54d9ae",
         "warn": "#e8b462",
         "danger": "#ef8075",
         "danger_solid": "#c9443a",
-        "log_bg": "#0e0f11",
-        "selection": "#5b3a22",
+        "log_bg": "#141415",
+        "selection": "#67462f",
         "knob": "#f8f4ee",
         "shadow": "#000000",
     },
     "light": {
-        "base": "#f3f1ec",
+        "base": "#f8f8f9",
+        "direct_line": "#c36c33", "vpn_line": "#676c78", "dock": "#ebebed",
         "sidebar": "#eae7e1",
-        "panel": "#fdfcfa",
-        "panel_high": "#f7f5f1",
+        "panel": "#ffffff",
+        "panel_high": "#f4f4f6",
         "raised": "#ffffff",
-        "border": "#e2ded6",
-        "border_strong": "#cec8be",
-        "hairline": "#ebe7e0",
-        "ink": "#1d1b18",
-        "ink_soft": "#3d3934",
-        "muted": "#716b62",
-        "faint": "#a29b91",
-        "accent": "#ee7b2f",
-        "accent_hi": "#f7954c",
-        "accent_lo": "#d9661d",
-        "accent_ink": "#22140a",
-        "accent_text": "#bb5512",
+        "border": "#e2e2e6",
+        "border_strong": "#d3d3d6",
+        "hairline": "#e7e7ea",
+        "ink": "#1c1c20",
+        "ink_soft": "#434348",
+        "muted": "#64646c",
+        "faint": "#6f7078",
+        "accent": "#fbab68",
+        "accent_hi": "#ffc694",
+        "accent_lo": "#f79950",
+        "accent_ink": "#311806",
+        "accent_text": "#9d490e",
         "success": "#2b8f62",
         "warn": "#a96d14",
         "danger": "#c4473b",
         "danger_solid": "#c9443a",
-        "log_bg": "#fbfaf7",
-        "selection": "#f7d6ba",
+        "log_bg": "#ffffff",
+        "selection": "#fddfc2",
         "knob": "#ffffff",
         "shadow": "#5a4a36",
     },
@@ -113,7 +115,11 @@ QToolTip { background: $raised; color: $ink; border: 1px solid $border_strong; b
 QFrame#Sidebar { background: $sidebar; border: none; border-right: 1px solid $hairline; }
 QFrame#Panel, QFrame#Card { background: $panel; border: 1px solid $border; border-radius: 14px; }
 QFrame#Segmented { background: $segment_bg; border: 1px solid $border; border-radius: 10px; }
-QFrame#Dock { background: $panel; border: 1px solid $border; border-radius: 12px; }
+QFrame#LaunchBar { background: $dock; border: none; }
+QFrame#CommandBar { background: $panel; border: 1px solid $border; border-radius: 9px; }
+QLineEdit#SearchEntry, QLineEdit#SearchEntry:focus { background: transparent; border: none; padding: 0 5px; font-size: 13px; }
+QFrame#SettingRow { background: transparent; border: none; border-bottom: 1px solid $hairline; }
+QLabel#SettingName { font-size: 14px; font-weight: 500; color: $ink; }
 QFrame#AboutHero { background: $panel; border: 1px solid $border; border-radius: 16px; }
 QFrame#VendorFrame { background: $panel; border: 1px solid $border; border-radius: 16px; }
 QFrame#MetricStrip { background: transparent; border: none; border-top: 1px solid $stage_line; border-radius: 0; }
@@ -123,14 +129,18 @@ QFrame#Divider { background: $hairline; border: none; min-height: 1px; max-heigh
 QFrame#StatusBar { background: transparent; border: none; border-top: 1px solid $hairline; }
 QWidget#VendorSlot { background: $panel_high; }
 
-QLabel#WindowBrand { font-size: 14px; font-weight: 600; color: $ink; }
+QFrame#Separator { background: $border; border: none; }
+QLabel#SceneTitle { font-family: "Microsoft YaHei Light", "Microsoft YaHei UI"; font-size: 48px; font-weight: 300; color: $ink; }
+QLabel#SceneCaption { font-size: 14px; color: $muted; }
+
+QLabel#WindowBrand { font-size: 15px; font-weight: 500; color: $ink; }
 QLabel#BrandSub { font-family: 'Segoe UI'; font-size: 10px; color: $faint; }
 QLabel#PageTitle { font-size: 16px; font-weight: 600; color: $ink; }
 QLabel#Headline { font-size: 30px; font-weight: 600; color: $ink; }
 QLabel#VendorTitle { font-size: 26px; font-weight: 600; color: $ink; }
 QLabel#AboutTitle { font-size: 22px; font-weight: 600; color: $ink; }
-QLabel#SectionTitle { font-size: 14px; font-weight: 600; color: $ink; }
-QLabel#GroupTitle { font-size: 12px; font-weight: 600; color: $muted; }
+QLabel#SectionTitle { font-size: 17px; font-weight: 600; color: $ink; }
+QLabel#GroupTitle { font-size: 19px; font-weight: 600; color: $ink; }
 QLabel#CardTitle { font-size: 13px; font-weight: 600; color: $ink; }
 QLabel#SessionState { font-size: 13px; font-weight: 600; color: $ink; }
 QLabel#Body { font-size: 12px; color: $ink_soft; }
@@ -140,8 +150,8 @@ QLabel#Eyebrow { font-family: 'Segoe UI'; font-size: 11px; font-weight: 600; col
 QLabel#Feedback { font-size: 12px; color: $accent_text; }
 QLabel#Version { font-family: 'Segoe UI'; font-size: 11px; color: $faint; }
 QLabel#Kbd { font-family: 'Segoe UI'; font-size: 11px; font-weight: 600; color: $ink_soft; background: $raised; border: 1px solid $border_strong; border-radius: 5px; padding: 2px 7px; }
-QLabel#MetricValue { font-family: 'Segoe UI'; font-size: 20px; font-weight: 600; color: $ink; }
-QLabel#MetricName { font-size: 11px; color: $muted; }
+QLabel#MetricValue { font-family: 'Segoe UI'; font-size: 23px; font-weight: 600; color: $ink; }
+QLabel#MetricName { font-size: 12px; color: $muted; }
 QLabel#MetricHint { font-size: 10px; color: $faint; }
 QLabel#WhitelistError { color: $danger; }
 QLabel#WhitelistHost { font-family: 'Cascadia Mono', 'Consolas'; font-size: 12px; color: $ink; }

@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>必应分流</title>
+<script>
+// Edge substitutes the query in its own address bar. No listener or storage.
+function bingTarget(input) {
+  let term = input.trim();
+  const manual = term.match(/^(cn|intl)\s+(.+)$/iu);
+  if (manual) term = manual[2].trim();
+  if (!term) return null;
+  // Pick an explicit, narrow list. A Chinese sentence may be about anything.
+  const domestic = /^(小红书|小紅書|北京大学|北京大學|哔哩哔哩|抖音|淘宝|京东|美团|微信|知乎|微博|高德地图|百度地图|中国知网|学信网|携程|拼多多|闲鱼|大众点评|12306|xiaohongshu|rednote|bilibili)(\s|官网|下载|登录|网页版|电脑版|客户端|入口|$)/iu;
+  const cn = manual ? manual[1].toLowerCase() === 'cn' : domestic.test(term);
+  const dest = new URL(cn ? 'https://cn.bing.com/search' : 'https://www.bing.com/search');
+  dest.searchParams.set('q', term);
+  if (cn) dest.searchParams.set('setlang','zh-hans');
+  return dest.href;
+}
+const next = bingTarget(new URL(location.href).searchParams.get('q') || '');
+if (next) location.replace(next);
+</script>
+<style>
+:root{color-scheme:light dark}body{margin:10vh auto;max-width:650px;padding:0 24px;font:16px/1.8 "Microsoft YaHei UI",sans-serif}h1{font-weight:500}code{overflow-wrap:anywhere}li{margin-bottom:10px}
+</style>
+<main>
+<h1>把必应分流接到 Edge 地址栏</h1>
+<p>平时照常搜索。「小红书」等列出的国内站点优先使用国内版，其余查询保留国际版。手动输入 <code>cn 关键词</code> 或 <code>intl 关键词</code> 可指定本次搜索使用哪个版本。</p>
+<ol>
+<li>打开 <code>edge://settings/searchEngines</code>，选择添加搜索引擎。名称填「必应分流」，快捷字填 <code>bh</code>。网址填下方整行。</li>
+<li><code id="template"></code></li>
+<li>先在地址栏输入 <code>bh</code>，按 Tab，再搜「小红书」。确认跳转到国内版且结果相关，再测试 <code>bh</code> 加 Tab 搜「Microsoft Edge」是否走国际版。若浏览器不接受本地地址或无法跳转，请保留原默认搜索引擎。</li>
+<li>验证成功后，可将「必应分流」设为默认。在「地址栏和搜索」里将新标签页搜索设为使用地址栏。如需恢复，先把默认值改回 Microsoft Bing。</li>
+</ol>
+<p>此页面只在本机选择要打开的必应域名，不保存搜索词。Edge 和必应仍可能保留各自的搜索历史。网页里继续搜索不会经过这个页面。伴航分流运行时，国内版走直连，国际版走快橙。</p>
+<script>document.getElementById('template').textContent = location.href.split(/[?#]/)[0]+'?q=%s';</script>
+</main>
+</html>

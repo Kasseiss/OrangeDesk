@@ -26,8 +26,9 @@ from .storage import state_root, migrate_preferences
 from .diagnostics import NetworkDiagnostics
 from .claude_protection import ClaudeProtection, ProtectionError
 from .wechat_direct import WeChatDirect, WeChatDirectError
+from .session_direct import SessionDirect
 
-APP_VERSION = "1.3.3"
+APP_VERSION = "1.4.1"
 FILETIME_TO_DOTNET = 504911232000000000
 IDLE_SECONDS = 120
 
@@ -80,6 +81,30 @@ def hidden_spawn(args: list[str], **kwargs) -> subprocess.Popen:
         kwargs.setdefault("startupinfo", info)
         kwargs.setdefault("creationflags", subprocess.CREATE_NO_WINDOW)
     return subprocess.Popen(args, **kwargs)
+
+
+HOTSPOT_WARNING = "热点防护：未确认仅连接已登记的 Wi-Fi。伴航不会重连，请检查快橙自身的连接。"
+
+
+def get_hotspot_fingerprint(resources: Path | None = None) -> str:
+    """Return only a hash of the active Wi-Fi profile and physical adapter."""
+    runtime = (resources or resource_root()) / "runtime.ps1"
+    try:
+        proc = hidden_spawn([powershell_path(), "-NoLogo", "-NoProfile", "-NonInteractive",
+                             "-ExecutionPolicy", "Bypass", "-File", str(runtime), "-Role", "HotspotIdentity"],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            out, _ = proc.communicate(timeout=12)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            raise
+        value = out.strip()
+        if proc.returncode == 0 and re.fullmatch(rb"[a-f0-9]{64}", value):
+            return value.decode("ascii")
+    except (OSError, ServiceError, subprocess.TimeoutExpired):
+        pass
+    raise ServiceError("热点防护：无法确认单一 Wi-Fi 出口。请只连接自己的手机热点后重试。")
 
 
 def process_identity(pid: int) -> tuple[int, str] | None:
@@ -429,6 +454,7 @@ class Coordinator:
         self._lock = threading.RLock()
         self._operations = threading.Lock()
         self._worker = None
+        self._worker_ticks = 0
         self._output = None
         self._session = None
         self._start_thread = None
@@ -450,6 +476,7 @@ class Coordinator:
         self._wechat_direct = WeChatDirect(
             self.root, self.resources,
             str(Path(os.environ.get("SystemRoot", "C:/Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"), user_sid)
+        self._session_direct = SessionDirect(self.root, self.resources, writer=atomic_json)
         self._cached = self._base_status()
 
     def _base_status(self) -> dict:
@@ -459,12 +486,13 @@ class Coordinator:
                     vendor_installed=False, session_path="", proxy_restored=None,
                     whitelist_applied_revision=None, whitelist_count=0,
                     diagnostics=self._diagnostics.status(), claude_protection=self._claude_protection.status(),
-                    wechat_direct=self._wechat_direct.status())
+                    wechat_direct=self._wechat_direct.status(), session_direct=self._session_direct.status())
 
     def status(self) -> dict:
         with self._lock:
             self._last_rpc = time.monotonic()
-            return dict(self._cached, state=self._state, message=self._message)
+            return dict(self._cached, state=self._state, message=self._message,
+                        session_direct=self._session_direct.status())
 
     def _set(self, state: str, message: str) -> None:
         with self._lock:
@@ -474,7 +502,9 @@ class Coordinator:
         # Files and process enumeration are read outside the status lock.
         self._claude_protection.refresh()
         protection = self._claude_protection.status()
-        self._wechat_direct.refresh()
+        # Legacy proxy handling is recovery-only. Do not launch recurring
+        # PowerShell service checks on machines using the built-in routes.
+        self._session_direct.refresh()
         wechat_direct = self._wechat_direct.status()
         running = vpn_running()
         installed = vendor_shortcut() is not None
@@ -503,6 +533,8 @@ class Coordinator:
         except OSError:
             ui_fresh = False
         with self._lock:
+            if worker is not self._worker or session != self._session:
+                return  # A concurrent stop/start replaced this observation.
             self._cached.update(vpn_running=running, vendor_installed=installed, diagnostics=diagnostics, claude_protection=protection,
                                 wechat_direct=wechat_direct,
                                 paused=paused, session_path=str(session or ""), logs=logs,
@@ -526,6 +558,7 @@ class Coordinator:
                 return
             exited = worker.poll() is not None
             if exited:
+                self._session_direct.stop()
                 ok = worker_status.get("State") == "Stopped" and int(worker_status.get("Result", 1)) == 0 and not worker_status.get("Error")
                 self._cached["connected"] = False
                 self._cached["active"] = 0
@@ -534,6 +567,7 @@ class Coordinator:
                     self._output.close()
                     self._output = None
                 self._worker = None
+                self._worker_ticks = 0
                 if ok:
                     restored = bool(worker_status.get("ProxyRestored"))
                     self._state = "stopped"
@@ -541,9 +575,13 @@ class Coordinator:
                 else:
                     self._state = "error"
                     self._message = str(worker_status.get("Error") or self._failure_message(logs) or "后台未能正常结束，请保留日志并使用恢复功能。")
+                if str(worker_status.get("Reason") or "").startswith("热点防护"):
+                    self._message = HOTSPOT_WARNING if ok else HOTSPOT_WARNING + " " + self._message
             elif worker_status.get("State") == "Running" and self._state == "starting":
                 self._state = "running"
                 self._message = "保活与分流已启用。" if not paused else "分流已启用，自动重连已暂停。"
+                if not self._stop_requested.is_set():
+                    self._session_direct.start(session, worker.pid, self._worker_ticks)
             elif self._state == "starting" and self._start_deadline and time.monotonic() > self._start_deadline:
                 (session / "stop").write_text("stop", encoding="utf-8")
                 self._state = "error"
@@ -574,6 +612,28 @@ class Coordinator:
             self._start_thread.start()
             return dict(self.status(), started=True)
 
+    def _check_hotspot_guard(self) -> None:
+        path = self.root / "hotspot-guard.json"
+        try:
+            if path.is_symlink():
+                raise ServiceError(HOTSPOT_WARNING)
+            with path.open("rb") as stream:
+                raw = stream.read(4097)
+            if len(raw) > 4096:
+                raise ServiceError(HOTSPOT_WARNING)
+            config = json.loads(raw.decode("utf-8-sig"))
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, RecursionError):
+            raise ServiceError(HOTSPOT_WARNING) from None
+        if not isinstance(config, dict) or type(config.get("enabled")) is not bool:
+            raise ServiceError(HOTSPOT_WARNING)
+        if config["enabled"]:
+            expected = config.get("fingerprint")
+            if (not isinstance(expected, str) or not re.fullmatch("[a-f0-9]{64}", expected)
+                    or get_hotspot_fingerprint(self.resources) != expected):
+                raise ServiceError(HOTSPOT_WARNING)
+
     def _start_job(self, paused: bool) -> None:
         with self._operations:
             try:
@@ -589,7 +649,9 @@ class Coordinator:
                     return
                 # ClickOnce activation can service/restart an existing vendor
                 # instance. Starting a companion must reuse the live instance.
-                if not vpn_running():
+                if vpn_running():
+                    self._check_hotspot_guard()
+                else:
                     self.open_vpn()
                 if self._stop_requested.is_set():
                     self._set("stopped", "启动已取消，未修改代理设置。")
@@ -610,10 +672,11 @@ class Coordinator:
                 except Exception:
                     output.close()
                     raise
+                worker_identity = process_identity(worker.pid)
                 with self._lock:
                     self._session, self._worker, self._output = session, worker, output
+                    self._worker_ticks = worker_identity[0] if worker_identity else 0
                     self._start_deadline = time.monotonic() + 45
-                worker_identity = process_identity(worker.pid)
                 atomic_json(self.root / "last-session.json", {"session_path": str(session), "worker_pid": worker.pid,
                             "worker_ticks": worker_identity[0] if worker_identity else 0, "controller_pid": os.getpid(), "controller_ticks": identity[0]})
                 if self._stop_requested.is_set():
@@ -626,6 +689,7 @@ class Coordinator:
         self._stop_requested.set()
         with self._operations:
             with self._lock:
+                self._session_direct.stop()
                 worker, session = self._worker, self._session
             if worker is None:
                 self._diagnostics.stop()
@@ -653,6 +717,8 @@ class Coordinator:
                 worker, session = self._worker, self._session
             if worker is None or worker.poll() is not None:
                 raise ServiceError("请先启动保活与分流。")
+            if not paused:
+                self._check_hotspot_guard()
             sentinel = session / "pause"
             if paused:
                 sentinel.write_text("pause", encoding="utf-8")
@@ -673,6 +739,10 @@ class Coordinator:
                 return self.status()
             raise ServiceError("还未安装快橙。请点击「安装快橙」，完成安装并登录后再启动。")
         # Shell activation preserves ClickOnce servicing and never executes a raw cache binary.
+        self._check_hotspot_guard()
+        # A stop can arrive while Windows enumerates profiles.
+        if self._state == "starting" and self._stop_requested.is_set():
+            return self.status()
         os.startfile(str(shortcut))
         return self.status()
 
@@ -680,6 +750,7 @@ class Coordinator:
         setup = self.resources / "vendor/FastOrangeSetup.exe"
         if not setup.is_file():
             raise ServiceError("未找到随附的快橙官方安装程序，请修复 OrangeDesk 安装。")
+        self._check_hotspot_guard()
         os.startfile(str(setup))
         with self._lock:
             self._message = "已打开快橙官方安装程序；请完成安装并登录。"
@@ -767,9 +838,17 @@ class Coordinator:
                 raise ServiceError("本地后台正在退出，请稍后重试。")
         if action == "status":
             return self.status()
-        if action in ("wechat-direct-enable", "wechat-direct-disable"):
+        if action in ("session-direct-enable", "session-direct-disable"):
             try:
-                result = self._wechat_direct.change(action == "wechat-direct-enable")
+                result = self._session_direct.change(action == "session-direct-enable")
+                return {"session_direct": result, "message": result["message"]}
+            except OSError as exc:
+                raise ServiceError("微信、QQ 直连设置未能保存，请检查本机目录访问权限。") from exc
+        if action == "wechat-direct-enable":
+            raise ServiceError("旧版微信代理已停用，请使用微信、QQ 临时直连。")
+        if action == "wechat-direct-disable":
+            try:
+                result = self._wechat_direct.change(False)
                 with self._lock:
                     self._cached["wechat_direct"] = result
                 return {"wechat_direct": result, "message": result.get("message", "")}
